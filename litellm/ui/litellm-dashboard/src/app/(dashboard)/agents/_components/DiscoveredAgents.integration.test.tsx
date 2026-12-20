@@ -53,6 +53,14 @@ afterEach(() => {
 });
 
 describe("Discovered agents", () => {
+  it("restores the selected source, membership and cursor from the URL", async () => {
+    const request = openInventory(`?agentSource=${eastId}&agentState=missing&agentCursor=page2`);
+    expect(await screen.findByText("Billing")).toBeVisible();
+    expect(request.mock.calls[0][0]).toContain(`source_id=${eastId}`);
+    expect(request.mock.calls[0][0]).toContain("state=missing");
+    expect(request.mock.calls[0][0]).toContain("cursor=page2");
+  });
+
   it("tells a retired source apart from the active one that reuses its name", async () => {
     const request = openInventory();
     await screen.findByText("Billing");
@@ -71,6 +79,22 @@ describe("Discovered agents", () => {
     expect(request.mock.calls[0][0]).toContain("state=missing");
   });
 
+  it("recovers from an unknown source without treating discovery as disabled", async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ detail: "Unknown source" }, { status: 404 }));
+    vi.stubGlobal("fetch", request);
+    render(<DiscoveredAgents token="test-token" />, {
+      searchParams: `?agentSource=${eastId}&agentCursor=old&agentState=missing`,
+    });
+    expect(await screen.findByText("Unknown source. Refresh to see all sources.")).toBeVisible();
+    request.mockResolvedValueOnce(Response.json(first));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Billing")).toBeVisible();
+    expect(request.mock.calls[1][0]).not.toMatch(/source_id=|cursor=/);
+    expect(request.mock.calls[1][0]).toContain("state=missing");
+  });
+
   it.each([404, 503])("keeps rows on an ordinary %i and clears them on access loss", async (status) => {
     const request = openInventory();
     expect(await screen.findByText("Billing")).toBeVisible();
@@ -84,6 +108,72 @@ describe("Discovered agents", () => {
     fireEvent.click(refresh);
     expect(await screen.findByRole("alert")).toHaveTextContent("Access unavailable");
     expect(screen.queryByText("Billing")).not.toBeInTheDocument();
+  });
+
+  it("retries the same cursor immediately after a temporary page failure", async () => {
+    const request = openInventory();
+    const next = await screen.findByRole("button", { name: "Next" });
+    request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    fireEvent.click(next);
+    expect(await screen.findByText("Discovery unavailable. Refresh to retry.")).toBeVisible();
+    expect(screen.getByText("Billing")).toBeVisible();
+    request.mockResolvedValueOnce(Response.json({ ...first, rows: [{ ...agent, name: "Last" }], next: null }));
+    fireEvent.click(next);
+    expect(await screen.findByText("Last")).toBeVisible();
+    expect(request.mock.calls[2][0]).toContain("cursor=cursor");
+  });
+
+  it("keeps keyboard focus on Next when the last page arrives", async () => {
+    const request = openInventory();
+    const next = await screen.findByRole("button", { name: "Next" });
+    request.mockResolvedValueOnce(Response.json({ ...first, rows: [{ ...agent, name: "Last" }], next: null }));
+    next.focus();
+    fireEvent.click(next);
+    expect(await screen.findByText("Last")).toBeVisible();
+    expect(next).toHaveFocus();
+    expect(next).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("keeps keyboard focus on Next after a snapshot conflict", async () => {
+    const request = openInventory();
+    const next = await screen.findByRole("button", { name: "Next" });
+    request.mockResolvedValueOnce(Response.json({}, { status: 409 }));
+    next.focus();
+    fireEvent.click(next);
+    expect(await screen.findByText("Inventory changed. Refresh to continue.")).toBeVisible();
+    expect(next).toHaveFocus();
+    expect(next).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("keeps previous results labeled and the requested source selected after a failed filter change", async () => {
+    const request = openInventory();
+    await screen.findByText("Billing");
+    request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    const filter = screen.getByRole("combobox", { name: "Source" });
+    fireEvent.change(filter, { target: { value: eastId } });
+    expect(await screen.findByText("Discovery unavailable. Refresh to retry.")).toBeVisible();
+    expect(filter).toHaveValue(eastId);
+    expect(screen.getByText("Showing previous results for All sources (Listed).")).toBeVisible();
+    expect(screen.getByText("Billing")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Next" })).toHaveAttribute("aria-disabled", "true");
+    request.mockResolvedValueOnce(Response.json(empty));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("No agents in this view")).toBeVisible();
+    expect(request.mock.calls.at(-1)?.[0]).toContain(`source_id=${eastId}`);
+    expect(screen.queryByText(/Showing previous results/)).not.toBeInTheDocument();
+  });
+
+  it("does not describe the new filters with the empty results of a retired source", async () => {
+    const request = openInventory(`?agentSource=${westId}`);
+    await screen.findByText("Billing");
+    const retired = { ...west, name: "Finance", state: "retired" };
+    request.mockResolvedValueOnce(Response.json({ ...empty, sources: [source, retired] }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("No agents in this view")).toBeVisible();
+    request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Source" }), { target: { value: eastId } });
+    expect(await screen.findByText("Showing previous results for Finance (retired) (Listed).")).toBeVisible();
+    expect(screen.queryByText("No agents in this view")).not.toBeInTheDocument();
   });
 
   it("opens only the selected source's version when two agents share an external ID", async () => {
