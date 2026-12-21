@@ -150,18 +150,22 @@ async def _update_with_snapshot(
     snapshot_before: Callable[[MCPToolset], None],
 ) -> MCPToolsetRow | _SnapshotUnavailable:
     where: Final = {"toolset_id": toolset_id}
-    async with prisma_client.tx() as tx:
-        table: Final[MCPToolsetTable] = getattr(tx, MCPToolsetRepository.table_name)
-        try:
+    writing = False  # rebind-ok: the fallback is safe only until the first write attempt
+    try:
+        async with prisma_client.tx() as tx:
+            table: Final[MCPToolsetTable] = getattr(tx, MCPToolsetRepository.table_name)
             await tx.execute_raw(
                 'SELECT toolset_id FROM "LiteLLM_MCPToolsetTable" WHERE toolset_id = $1 FOR UPDATE', toolset_id
             )
             before: Final = await table.find_unique(where=where)
             if before is not None:
                 snapshot_before(_toolset_from_row(before))
-        except Exception:
-            return _SnapshotUnavailable()
-        return await table.update(where=where, data=changes)
+            writing = True  # rebind-ok: an update or commit failure must propagate without a second write
+            return await table.update(where=where, data=changes)
+    except Exception:
+        if writing:
+            raise
+        return _SnapshotUnavailable()
 
 
 async def update_mcp_toolset(
