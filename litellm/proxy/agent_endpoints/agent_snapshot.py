@@ -22,6 +22,12 @@ def _text(value: object) -> str:
     return value.encode("utf-8").decode("utf-8")
 
 
+def _enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise TypeError("enabled must be a bool.")
+    return value
+
+
 def _limit(value: object) -> int | None:
     if value is not None and type(value) is not int:
         raise TypeError("Expected an integer or None.")
@@ -90,6 +96,7 @@ class AgentSnapshot:
     def __post_init__(self) -> None:
         _text(self.agent_name)
         _text(self.execution_mode)
+        _enabled(self.enabled)
         for limit in (self.tpm_limit, self.rpm_limit, self.session_tpm_limit, self.session_rpm_limit):
             _limit(limit)
         object.__setattr__(self, "agent_card_params", _frozen_object(self.agent_card_params))
@@ -98,11 +105,16 @@ class AgentSnapshot:
         object.__setattr__(self, "extra_headers", _frozen_names(self.extra_headers))
         object.__setattr__(self, "kill_switch", _frozen_object(self.kill_switch))
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, AgentSnapshot):
+            return NotImplemented
+        return same_configuration(self, other)
+
+    def __hash__(self) -> int:
+        return hash(canonical_json_bytes(self.normalized()))
+
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> "AgentSnapshot":
-        enabled: Final = raw.get("enabled", True)
-        if type(enabled) is not bool:
-            raise TypeError("enabled must be a bool.")
         return cls(
             agent_name=_text(raw.get("agent_name")),
             agent_card_params=_frozen_object(raw.get("agent_card_params")),
@@ -110,7 +122,7 @@ class AgentSnapshot:
             static_headers=_frozen_headers(raw.get("static_headers")),
             extra_headers=_frozen_names(raw.get("extra_headers")),
             kill_switch=_frozen_object(raw.get("kill_switch")),
-            enabled=enabled,
+            enabled=_enabled(raw.get("enabled", True)),
             execution_mode=_text(raw.get("execution_mode", "autonomous")),
             tpm_limit=_limit(raw.get("tpm_limit")),
             rpm_limit=_limit(raw.get("rpm_limit")),
