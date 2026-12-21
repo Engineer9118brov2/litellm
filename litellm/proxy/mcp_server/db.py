@@ -789,9 +789,7 @@ async def _mcp_server_write_if_identifier_free(
             if conflict is not None:
                 return conflict
             if lock_server_id is not None:
-                await tx.execute_raw(
-                    'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
-                )
+                await _lock_mcp_server(tx, lock_server_id)
             row: Final = await write(tx.litellm_mcpservertable)
             if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
                 raise _RollbackInvalidBinding(failure)
@@ -825,6 +823,10 @@ async def get_mcp_catalog_revision(prisma_client: PrismaClient) -> int | None:
     if row is None:
         return None
     return int(row.reload_revision or 0)
+
+
+async def _lock_mcp_server(tx: _UserEnvVarsTransactionClient, server_id: str) -> None:
+    await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
 
 
 async def _db_update_mcp_server_row(
@@ -2750,21 +2752,27 @@ async def set_mcp_server_pinned_tools(
     server_id: str,
     pinned_tools: Mapping[str, PinnedMCPTool] | None,
     touched_by: str,
-) -> LiteLLM_MCPServerTable | None:
-    """Replace the server's pinned catalog; ``None`` unpins. Only this write path sets the pin."""
+) -> tuple[LiteLLM_MCPServerTable | None, LiteLLM_MCPServerTable] | None:
+    """Return the rows immediately before and after replacing the pinned catalog. None unpins."""
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
-    if await _db_find_mcp_server_row(prisma_client, server_id) is None:
-        return None
     snapshot: Final = {name: tool.model_dump() for name, tool in (pinned_tools or {}).items()}
-    updated: Final = await _db_update_mcp_server_row(
-        prisma_client,
-        server_id,
-        {"pinned_tools": safe_dumps(snapshot), "updated_by": touched_by},
-    )
-    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
-    decrypt_global_env_var_values(table.env_vars)
-    return table
+    where: Final = {"server_id": server_id}
+    async with _db_transaction_manager(prisma_client) as tx:
+        await _lock_mcp_server(tx, server_id)
+        stored: Final = await tx.litellm_mcpservertable.find_unique(where=where)
+        if stored is None:
+            return None
+        before: Final = readable_mcp_server(stored)
+        updated: Final = await tx.litellm_mcpservertable.update(
+            where=where,
+            data={"pinned_tools": safe_dumps(snapshot), "updated_by": touched_by},
+        )
+        if updated is None:
+            return None
+        after: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+        decrypt_global_env_var_values(after.env_vars)
+        return before, after
 
 
 async def reject_mcp_server(

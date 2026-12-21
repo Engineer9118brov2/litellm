@@ -1150,7 +1150,6 @@ async def test_register_and_update_bodies_never_write_pinned_tools():
 @pytest.mark.asyncio
 async def test_set_mcp_server_pinned_tools_writes_the_snapshot_and_null_clears_it():
     mock_prisma = _mock_prisma()
-    mock_prisma.db.litellm_mcpservertable.find_unique = AsyncMock(return_value=MagicMock())
     pinned = {"list_notes": PinnedMCPTool(description="List notes", input_schema={"type": "object"})}
 
     record = await set_mcp_server_pinned_tools(mock_prisma, "test-server", pinned, "admin")
@@ -1161,10 +1160,32 @@ async def test_set_mcp_server_pinned_tools_writes_the_snapshot_and_null_clears_i
         "list_notes": {"description": "List notes", "input_schema": {"type": "object"}}
     }
     assert written["data"]["updated_by"] == "admin"
-    assert record is not None and record.server_id == "test-server"
+    assert record is not None and record[1].server_id == "test-server"
 
     await set_mcp_server_pinned_tools(mock_prisma, "test-server", None, "admin")
     assert mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]["pinned_tools"] == "{}"
+
+
+@pytest.mark.asyncio
+async def test_pinning_uses_the_writers_latest_settings_for_both_audit_snapshots() -> None:
+    from typing import Final
+
+    prisma: Final = _mock_prisma()
+    old: Final = prisma.db.litellm_mcpservertable.find_unique.return_value
+    current: Final = old.model_copy(update={"rpm": 42})
+    pinned: Final = {"list_notes": PinnedMCPTool(description="List notes")}
+    writer: Final = prisma.db.tx.return_value.__aenter__.return_value
+    writer.litellm_mcpservertable = AsyncMock(
+        find_unique=AsyncMock(return_value=current),
+        update=AsyncMock(
+            return_value=current.model_copy(update={"pinned_tools": {"list_notes": {"description": "List notes"}}})
+        ),
+    )
+    result: Final = await set_mcp_server_pinned_tools(prisma, "test-server", pinned, "admin")
+    assert result is not None
+    before, after = result
+    assert before is not None and (before.rpm, after.rpm) == (42, 42)
+    assert not before.pinned_tools and after.pinned_tools == pinned
 
 
 @pytest.mark.asyncio

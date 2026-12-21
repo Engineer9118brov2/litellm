@@ -1815,7 +1815,7 @@ if MCP_AVAILABLE:
                     "error": f"MCP server '{server_id}' exposes no tools that pass the guardrails; nothing to pin."
                 },
             )
-        await _store_pinned_tools(stored, snapshot, user_api_key_dict)
+        await _store_pinned_tools(server_id, snapshot, user_api_key_dict)
         return snapshot
 
     @router.delete(
@@ -1840,27 +1840,28 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found in the database."},
             )
-        await _store_pinned_tools(stored, None, user_api_key_dict)
+        await _store_pinned_tools(server_id, None, user_api_key_dict)
         return {"server_id": server_id, "status": "unpinned"}
 
     async def _store_pinned_tools(
-        stored: LiteLLM_MCPServerTable,
+        server_id: str,
         pinned_tools: Mapping[str, PinnedMCPTool] | None,
         user_api_key_dict: UserAPIKeyAuth,
     ) -> None:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        record: Final = await set_mcp_server_pinned_tools(
+        change: Final = await set_mcp_server_pinned_tools(
             prisma_client,
-            stored.server_id,
+            server_id,
             pinned_tools,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
         )
-        if record is None:
+        if change is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error": f"MCP server '{stored.server_id}' not found in the database."},
+                detail={"error": f"MCP server '{server_id}' not found in the database."},
             )
-        await audit_mcp_server_change("updated", record.server_id, user_api_key_dict, before=stored, after=record)
+        before, record = change
+        await audit_mcp_server_change("updated", record.server_id, user_api_key_dict, before=before, after=record)
         await global_mcp_server_manager.update_server(record)
         await global_mcp_server_manager.reload_servers_from_database()
 

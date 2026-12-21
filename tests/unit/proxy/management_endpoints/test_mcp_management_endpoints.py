@@ -9291,7 +9291,7 @@ class TestPinMCPServerTools:
 
         monkeypatch.setattr(litellm, "callbacks", [_PoisonedDescriptionGuardrail()])
         stored = generate_mock_mcp_server_db_record(server_id="srv-1")
-        store_mock = AsyncMock(return_value=stored)
+        store_mock = AsyncMock(return_value=(stored, stored))
         manager = self._manager(
             [
                 ("list_notes", "List notes", {"type": "object"}),
@@ -9337,11 +9337,33 @@ class TestPinMCPServerTools:
         manager.reload_servers_from_database.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_a_pin_does_not_claim_a_concurrent_limit_change(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import pin_mcp_server_tools
+        from litellm.proxy.management_helpers import audit_logs
+
+        logs: Final = AsyncMock()
+        monkeypatch.setattr(audit_logs, "create_audit_log_for_update", logs)
+        monkeypatch.setattr(litellm, "store_audit_logs", True)
+        initial: Final = generate_mock_mcp_server_db_record(server_id="srv-1", rpm=30)
+        current: Final = initial.model_copy(update={"rpm": 42})
+        saved: Final = current.model_copy(update={"pinned_tools": {"count_notes": PinnedMCPTool(description="")}})
+        manager: Final = self._manager([("count_notes", None, {})])
+        admin: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+        with ExitStack() as stack:
+            for context in self._pin_patches(initial, AsyncMock(return_value=(current, saved)), manager):
+                stack.enter_context(context)
+            await pin_mcp_server_tools(server_id="srv-1", request=_make_mock_request(), user_api_key_dict=admin)
+
+        entry: Final = logs.await_args.kwargs["request_data"]
+        assert json.loads(entry.before_value)["rpm"] == 42
+        assert json.loads(entry.updated_values)["changed_fields"] == ["pinned_tools"]
+
+    @pytest.mark.asyncio
     async def test_unpin_clears_the_stored_snapshot(self):
         from litellm.proxy.management_endpoints.mcp_management_endpoints import unpin_mcp_server_tools
 
         stored = generate_mock_mcp_server_db_record(server_id="srv-1")
-        store_mock = AsyncMock(return_value=stored)
+        store_mock = AsyncMock(return_value=(stored, stored))
         manager = self._manager([])
         admin = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
 
