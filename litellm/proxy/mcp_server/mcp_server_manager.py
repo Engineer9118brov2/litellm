@@ -2418,6 +2418,7 @@ class MCPServerManager:
         }
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
+        self._incomplete_listed_tools_keys: set[tuple[str, str | None]] = set()  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._known_tool_prefixes_of: tuple[Mapping[str, MCPServer], frozenset[str]] | None = None
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
@@ -5352,15 +5353,22 @@ class MCPServerManager:
                 user_api_key_auth=user_api_key_auth,
                 raw_headers=raw_headers,
             )
+            is_complete_listing: Final = (params is None or params.cursor is None) and not page.next_cursor
             prefixed_or_original_tools: Final = self._create_prefixed_tools(
                 guarded_tools,
                 server,
                 add_prefix=add_prefix,
-                register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
+                register_bare_names=is_complete_listing,
                 listing_updates=listing_updates,
             )
             self.record_listed_tools(
-                server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
+                server,
+                guarded_tools,
+                listed_caller,
+                listed_generation,
+                record_listing=record_listing,
+                continuation=params is not None and params.cursor is not None,
+                is_complete=not bool(page.next_cursor),
             )
 
             return page.model_copy(update={"tools": prefixed_or_original_tools})
@@ -5519,6 +5527,7 @@ class MCPServerManager:
 
     def _drop_listed_tools(self, server_id: str) -> None:
         self._listed_tools_by_server_id.pop(server_id, None)
+        self._incomplete_listed_tools_keys = {key for key in self._incomplete_listed_tools_keys if key[0] != server_id}
         self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
 
     def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
@@ -5580,6 +5589,7 @@ class MCPServerManager:
         *,
         record_listing: bool = True,
         continuation: bool = False,
+        is_complete: bool = True,
     ) -> None:
         """Store the catalog served to ``caller``. ``generation`` is the server's listed-tools generation
         read before the listing's upstream fetch; the record is skipped when it no longer matches."""
@@ -5600,6 +5610,13 @@ class MCPServerManager:
             (identity, listing),
         )
         self._listed_tools_by_server_id[server.server_id] = MappingProxyType(dict(entries))
+        for evicted_identity, _ in callers[:evicted]:
+            self._incomplete_listed_tools_keys.discard((server.server_id, evicted_identity))
+        listing_complete: Final = is_complete and (not continuation or identity in existing)
+        if listing_complete:
+            self._incomplete_listed_tools_keys.discard((server.server_id, identity))
+        else:
+            self._incomplete_listed_tools_keys.add((server.server_id, identity))
 
     def _discovery_key(
         self,
@@ -5669,6 +5686,7 @@ class MCPServerManager:
         extra_headers: Mapping[str, str] | None = None,
         raw_headers: Mapping[str, str] | None = None,
         client_ip: str | None = None,
+        add_prefix: bool = True,
     ) -> "CatalogListResult":
         from mcp.types import ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
 
@@ -5712,13 +5730,19 @@ class MCPServerManager:
             raise
         match page:
             case ListPromptsResult():
-                return page.model_copy(update={"prompts": self._create_prefixed_prompts(page.prompts, server)})
+                return page.model_copy(
+                    update={"prompts": self._create_prefixed_prompts(page.prompts, server, add_prefix=add_prefix)}
+                )
             case ListResourcesResult():
-                return page.model_copy(update={"resources": self._create_prefixed_resources(page.resources, server)})
+                return page.model_copy(
+                    update={"resources": self._create_prefixed_resources(page.resources, server, add_prefix=add_prefix)}
+                )
             case ListResourceTemplatesResult():
                 return page.model_copy(
                     update={
-                        "resource_templates": self._create_prefixed_resource_templates(page.resource_templates, server)
+                        "resource_templates": self._create_prefixed_resource_templates(
+                            page.resource_templates, server, add_prefix=add_prefix
+                        )
                     }
                 )
             case _:
@@ -5733,8 +5757,13 @@ class MCPServerManager:
         add_prefix: bool = True,
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
+        raise_on_error: bool = False,
     ) -> list[Prompt]:
-        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "prompt"):
+        if isinstance(server, BuiltinToolServer):
+            return []
+        if self._skip_blocked_stdio_listing(server, "prompt"):
+            if raise_on_error:
+                raise HTTPException(status_code=403, detail=MCP_STDIO_DISABLED_MESSAGE)
             return []
         try:
             headers: Final = (
@@ -5778,6 +5807,8 @@ class MCPServerManager:
         except Exception as error:
             verbose_logger.warning("Failed to get prompts from server %s: %s", server.name, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
+            if raise_on_error:
+                raise
             return []
 
     async def get_resources_from_server(
@@ -6802,6 +6833,25 @@ class MCPServerManager:
             return None
         return listed.get(name)
 
+    def has_recorded_upstream_tool(
+        self,
+        server: MCPServer,
+        tool_name: str,
+        caller: ListedToolsCaller | None = None,
+    ) -> bool | None:
+        listed_by_caller: Final = self._listed_tools_by_server_id.get(server.server_id)
+        if not listed_by_caller:
+            return None
+        identity: Final = self._listed_tools_identity(server, caller)
+        listed: Final = listed_by_caller.get(identity)
+        if listed is None:
+            return None
+        if tool_name in listed:
+            return True
+        if (server.server_id, identity) in self._incomplete_listed_tools_keys:
+            return None
+        return False
+
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True
     ) -> list[Prompt]:
@@ -6823,8 +6873,7 @@ class MCPServerManager:
 
             name_to_use = prefixed_name if add_prefix else prompt.name
 
-            prompt.name = name_to_use
-            prefixed_prompts.append(prompt)
+            prefixed_prompts.append(prompt.model_copy(update={"name": name_to_use}))
 
         verbose_logger.info("Successfully fetched %s prompts from server %s", len(prefixed_prompts), server.name)
         return prefixed_prompts
@@ -6839,8 +6888,7 @@ class MCPServerManager:
 
         for resource in resources:
             name_to_use = add_server_prefix_to_name(resource.name, prefix) if add_prefix else resource.name
-            resource.name = name_to_use
-            prefixed_resources.append(resource)
+            prefixed_resources.append(resource.model_copy(update={"name": name_to_use}))
 
         verbose_logger.info("Successfully fetched %s resources from server %s", len(prefixed_resources), server.name)
         return prefixed_resources
@@ -6860,8 +6908,7 @@ class MCPServerManager:
             name_to_use = (
                 add_server_prefix_to_name(resource_template.name, prefix) if add_prefix else resource_template.name
             )
-            resource_template.name = name_to_use
-            prefixed_templates.append(resource_template)
+            prefixed_templates.append(resource_template.model_copy(update={"name": name_to_use}))
 
         verbose_logger.info(
             "Successfully fetched %s resource templates from server %s", len(prefixed_templates), server.name
@@ -7835,11 +7882,40 @@ class MCPServerManager:
         )
 
     # interface-ok: the model tool loop's post-call checks must follow the server call_tool resolves
-    def guardrails_for_tool_call(self, server_name: str, name: str) -> tuple[str, ...]:
+    def guardrails_for_tool_call(
+        self,
+        server_name: str,
+        name: str,
+        *,
+        expected_server_id: str | None = None,
+    ) -> tuple[str, ...]:
         """Guardrails listed by the server ``call_tool`` sends this call to.
 
         Raises ValueError for an unknown tool and a 403 HTTPException for a blocked stdio server."""
-        return tuple(self._resolve_mcp_server_for_tool_call(server_name, name).guardrails or ())
+        resolved: Final = (
+            self._resolve_expected_mcp_server_for_tool_call(expected_server_id, server_name, name)
+            if expected_server_id is not None
+            else self._resolve_mcp_server_for_tool_call(server_name, name)
+        )
+        return tuple(resolved.guardrails or ())
+
+    def _resolve_expected_mcp_server_for_tool_call(
+        self,
+        expected_server_id: str,
+        server_name: str,
+        name: str,
+    ) -> MCPServer:
+        expected_server: Final = self.get_mcp_server_by_id(expected_server_id)
+        if expected_server is not None:
+            if is_mcp_stdio_blocked(expected_server.transport):
+                raise HTTPException(status_code=403, detail=MCP_STDIO_DISABLED_MESSAGE)
+            return expected_server
+        matched: Final = self.get_mcp_server_from_tool_name(add_server_prefix_to_name(name, server_name))
+        if matched is not None and matched.server_id == expected_server_id:
+            if is_mcp_stdio_blocked(matched.transport):
+                raise HTTPException(status_code=403, detail=MCP_STDIO_DISABLED_MESSAGE)
+            return matched
+        raise ValueError(f"Tool {name} not found")
 
     def _resolve_mcp_server_for_tool_call(
         self,
@@ -8103,6 +8179,7 @@ class MCPServerManager:
         catalog_auth_header: str | None | EllipsisType = ...,
         listed_tool: MCPTool | None | EllipsisType = ...,
         incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+        expected_server_id: str | None = None,
     ) -> CallToolResult | InputRequiredResult:
         """
         Call a tool with the given name and arguments
@@ -8126,8 +8203,15 @@ class MCPServerManager:
             CallToolResult from the MCP server
         """
         start_time: Final = datetime.datetime.now()
+        resolved_server: Final = (
+            self._resolve_expected_mcp_server_for_tool_call(expected_server_id, server_name, name)
+            if expected_server_id is not None
+            else self._resolve_mcp_server_for_tool_call(server_name, name)
+        )
         mcp_server: Final = await resolve_usable_server(
-            self._resolve_mcp_server_for_tool_call(server_name, name), user_api_key_auth, preflight_token=False
+            resolved_server,
+            user_api_key_auth,
+            preflight_token=False,
         )
         if isinstance(mcp_server, BuiltinToolServer):
             return await self._call_native_tool(

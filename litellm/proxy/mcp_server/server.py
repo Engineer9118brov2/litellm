@@ -998,6 +998,9 @@ if MCP_AVAILABLE:
                     if isinstance(request, StarletteRequest)
                     else None
                 ),
+                scoped_server_endpoint=_get_scoped_server_endpoint(
+                    request.scope if isinstance(request, StarletteRequest) else None
+                ),
             )
 
     def _sse_message_team_id(
@@ -1219,6 +1222,7 @@ if MCP_AVAILABLE:
                     initial.wire_compat,
                     initial.protocol_version,
                     incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, auth),
+                    scoped_server_endpoint=initial.scoped_server_endpoint,
                 )
 
             authorization: Final = SubscriptionAuthorization(initial, authorize, _owner_fingerprint_for)
@@ -2625,6 +2629,7 @@ if MCP_AVAILABLE:
         oauth2_headers: Mapping[str, str] | None,
         raw_headers: Mapping[str, str] | None,
         client_ip: str | None,
+        scoped_server_endpoint: bool = False,
     ) -> JSONResponse | None:
         if peek is None or not defer_upstream_probes or targets_disabled_capability:
             return None
@@ -2639,6 +2644,7 @@ if MCP_AVAILABLE:
                 oauth2_headers=oauth2_headers,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
+                scoped_server_endpoint=scoped_server_endpoint,
             ),
         )
 
@@ -2716,7 +2722,7 @@ if MCP_AVAILABLE:
             body: Final = await peek.body() if peek is not None else b""
             initialize_envelope: Final = _initialize_envelope(body)
             is_initialize: Final = initialize_envelope is not None
-            scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1
+            scoped_server_endpoint: Final = _is_single_server_scoped_endpoint(scope, path)
             request_headers: Final = StarletteRequest(scope).headers
             defer_upstream_probes: Final = request_headers.get(
                 "mcp-protocol-version"
@@ -2837,6 +2843,7 @@ if MCP_AVAILABLE:
                 oauth2_headers=oauth2_headers,
                 raw_headers=raw_headers,
                 client_ip=_client_ip,
+                scoped_server_endpoint=scoped_server_endpoint,
             )
             if rejection is not None:
                 await rejection(scope, receive, send)
@@ -2970,6 +2977,7 @@ if MCP_AVAILABLE:
                     oauth2_headers=oauth2_headers,
                     raw_headers=raw_headers,
                     client_ip=_client_ip,
+                    scoped_server_endpoint=scoped_server_endpoint,
                     session_id=session_id if use_stateful else None,
                     touch_last_seen=(scope.get("method") or "").upper() != "DELETE",
                     copy_existing_session_auth_context=is_initialize or is_cancellation,
@@ -3104,7 +3112,7 @@ if MCP_AVAILABLE:
                 raw_headers,
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
-            scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1
+            scoped_server_endpoint: Final = _is_single_server_scoped_endpoint(scope, path)
 
             # Extract client IP for MCP access control
             _sse_client_ip: Final = IPAddressUtils.get_mcp_client_ip(StarletteRequest(scope))
@@ -3168,6 +3176,7 @@ if MCP_AVAILABLE:
                 oauth2_headers=oauth2_headers,
                 raw_headers=raw_headers,
                 client_ip=_sse_client_ip,
+                scoped_server_endpoint=scoped_server_endpoint,
             )
 
             owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _sse_client_ip)
@@ -3292,6 +3301,7 @@ if MCP_AVAILABLE:
         oauth2_headers: dict[str, str] | None = None,
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
+        scoped_server_endpoint: bool = False,
     ) -> None:
         auth_user.user_api_key_auth = user_api_key_auth
         auth_user.mcp_auth_header = mcp_auth_header
@@ -3300,6 +3310,9 @@ if MCP_AVAILABLE:
         auth_user.oauth2_headers = oauth2_headers
         auth_user.raw_headers = raw_headers
         auth_user.client_ip = client_ip
+        auth_user.scoped_server_endpoint = (  # rebind-ok: stateful session auth context updates in place
+            scoped_server_endpoint
+        )
 
     def set_auth_context(
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -3309,6 +3322,7 @@ if MCP_AVAILABLE:
         oauth2_headers: dict[str, str] | None = None,
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
+        scoped_server_endpoint: bool = False,
     ) -> MCPAuthenticatedUser:
         """
         Set the UserAPIKeyAuth in the auth context variable.
@@ -3328,6 +3342,7 @@ if MCP_AVAILABLE:
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             client_ip=client_ip,
+            scoped_server_endpoint=scoped_server_endpoint,
         )
         auth_context_var.set(auth_user)
         return auth_user
@@ -3366,6 +3381,7 @@ if MCP_AVAILABLE:
         session_id: str | None = None,
         touch_last_seen: bool = True,
         copy_existing_session_auth_context: bool = False,
+        scoped_server_endpoint: bool = False,
     ) -> MCPAuthenticatedUser:
         auth_user: Final = _stateful_session_auth_contexts.get(session_id) if session_id else None
         if auth_user is not None and session_id is not None:
@@ -3380,6 +3396,7 @@ if MCP_AVAILABLE:
                     oauth2_headers=oauth2_headers,
                     raw_headers=raw_headers,
                     client_ip=client_ip,
+                    scoped_server_endpoint=scoped_server_endpoint,
                 )
             _update_auth_context(
                 auth_user=auth_user,
@@ -3390,6 +3407,7 @@ if MCP_AVAILABLE:
                 oauth2_headers=oauth2_headers,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
+                scoped_server_endpoint=scoped_server_endpoint,
             )
             auth_context_var.set(auth_user)
             return auth_user
@@ -3401,6 +3419,7 @@ if MCP_AVAILABLE:
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             client_ip=client_ip,
+            scoped_server_endpoint=scoped_server_endpoint,
         )
 
     def _wrap_send_with_stateful_session_auth_context(
@@ -3575,6 +3594,21 @@ if MCP_AVAILABLE:
         if session is not None:
             return session
         return _get_current_session()
+
+    def _is_single_server_scoped_endpoint(scope: Mapping[str, object], path: str) -> bool:
+        original_path: Final = scope.get("_original_path")
+        if isinstance(original_path, str) and "," in original_path:
+            return False
+        if "," in path:
+            return False
+        return len(_get_mcp_servers_in_path(path) or []) == 1
+
+    def _get_scoped_server_endpoint(scope: Mapping[str, object] | None = None) -> bool:
+        snapshot: Final = scope.get(_MCP_REQUEST_AUTH_SNAPSHOT) if scope is not None else None
+        if isinstance(snapshot, MCPAuthenticatedUser):
+            return snapshot.scoped_server_endpoint
+        active_auth: Final = get_active_auth_context()
+        return active_auth.scoped_server_endpoint if active_auth is not None else False
 
     def get_active_auth_context() -> MCPAuthenticatedUser | None:
         """Return auth context from ContextVar or session storage."""
