@@ -1193,3 +1193,46 @@ async def test_a_version_already_in_the_active_format_is_not_rewritten() -> None
     database: Final = _FakeDatabase(_history(3))
     assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY) == 0
     assert database.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong_key", [True, False])
+async def test_unreadable_history_never_announces_a_completed_rotation(wrong_key: bool) -> None:
+    saved: Final = seal(AgentSnapshot("saved"), signing_key=PREVIOUS_KEY)
+    tables: Tables = {"LiteLLM_AgentRevision": [{"id": "saved", "config": saved if wrong_key else "unreadable"}]}
+    database: Final = _FakeDatabase(tables)
+
+    outcome, logged = await _run(database, previous_master_key=UNRELATED_KEY if wrong_key else PREVIOUS_KEY)
+
+    assert isinstance(outcome, MigrationFailed)
+    assert f"Keep {MIGRATE_FROM_MASTER_KEY_ENV_VAR} set" in logged[-1]
+    assert "may now delete" not in logged[-1]
+    assert database.writes == []
+
+
+@pytest.mark.asyncio
+async def test_history_changed_during_rotation_must_open_with_the_new_key() -> None:
+    saved: Final = seal(AgentSnapshot("saved"), signing_key=PREVIOUS_KEY)
+    tables: Tables = {"LiteLLM_AgentRevision": [{"id": "saved", "config": saved}]}
+
+    class _ConcurrentEdit(_FakeDatabase):
+        async def execute_raw(self, query: str, *args: object) -> int:
+            self.tables["LiteLLM_AgentRevision"][0]["config"] = "unreadable"
+            return 0
+
+    outcome, logged = await _run(_ConcurrentEdit(tables))
+
+    assert isinstance(outcome, MigrationFailed)
+    assert "may now delete" not in logged[-1]
+
+
+@pytest.mark.asyncio
+async def test_rotation_accepts_history_already_under_the_destination_key() -> None:
+    saved: Final = seal(AgentSnapshot("saved"), signing_key=NEW_KEY)
+    tables: Tables = {"LiteLLM_AgentRevision": [{"id": "saved", "config": saved}, {"id": "deleted", "config": None}]}
+    database: Final = _FakeDatabase(tables)
+
+    outcome, _ = await _run(database)
+
+    assert outcome is NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
+    assert database.writes == []

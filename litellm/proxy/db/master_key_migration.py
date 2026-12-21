@@ -8,7 +8,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.proxy.agent_endpoints.agent_snapshot import is_sealed, opens, resealed
+from litellm.proxy.agent_endpoints.agent_snapshot import UnreadableRevision, is_sealed, opens, resealed
 from litellm.proxy.auth.master_key_boot_check import (
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_SALT_KEY_ENV_VAR,
@@ -41,6 +41,7 @@ _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
     "LiteLLM_MCPServerTable", "server_id", "additional_auth", in_lock_order=True
 )
 _CONFIG_COLUMN: Final = _SecretColumn("LiteLLM_Config", "param_name", "param_value")
+_HISTORY_COLUMN: Final = _SecretColumn("LiteLLM_AgentRevision", "id", "config", is_json=False, read_in_pages=True)
 _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_ProxyModelTable", "model_id", "litellm_params"),
     _SecretColumn("LiteLLM_CredentialsTable", "credential_id", "credential_values"),
@@ -65,7 +66,7 @@ _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_UserTable", "user_id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedTeamTable", "id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedVerificationToken", "id", "metadata", only_rows_with_marked_ciphertexts=True),
-    _SecretColumn("LiteLLM_AgentRevision", "id", "config", is_json=False, read_in_pages=True),
+    _HISTORY_COLUMN,
 )
 
 _STORED_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -95,19 +96,33 @@ def replace_ciphertexts(value: JsonValue, replacement_for: ReplaceCiphertext, de
             return value, 0
 
 
-async def count_values_encrypted_with(database: SupportsRawQueries, signing_key: str) -> int:
+async def count_values_encrypted_with(
+    database: SupportsRawQueries, signing_key: str, *, history_destination: str | None = None
+) -> int:
     def keep(value: str) -> str | None:
         if is_sealed(value):
             return value if opens(value, signing_key) else None
         return None if decrypt_if_encrypted_with(value, signing_key) is None else value
 
-    return sum([await _count_in(database, column, keep) for column in await _secret_columns_in(database)])
+    return sum(
+        [await _count_in(database, column, keep, history_destination) for column in await _secret_columns_in(database)]
+    )
 
 
-async def _count_in(database: SupportsRawQueries, column: _SecretColumn, matching: ReplaceCiphertext) -> int:
+async def _count_in(
+    database: SupportsRawQueries, column: _SecretColumn, matching: ReplaceCiphertext, history_destination: str | None
+) -> int:
     found = 0  # rebind-ok: running total, so that only one page of rows is held at a time
     async for row in _rows_of(database, column):
-        found += _replace_column_ciphertexts(column, _STORED_VALUE.validate_python(row[column.column]), matching)[1]
+        stored: Final = _STORED_VALUE.validate_python(row[column.column])
+        if column == _HISTORY_COLUMN and history_destination is not None:
+            if isinstance(stored, str) and opens(stored, history_destination):
+                continue
+            if not isinstance(stored, str) or not is_sealed(stored) or matching(stored) is None:
+                raise UnreadableRevision("Neither migration key can open a stored agent revision.")
+            found += 1
+            continue
+        found += _replace_column_ciphertexts(column, stored, matching)[1]
     return found
 
 
@@ -451,13 +466,13 @@ async def _migrate(
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
     if change.refused_when_database_stores_salt_key and await _database_stores_salt_key(database):
         raise SaltKeyStoredInDatabaseError
-    found: Final = await count_values_encrypted_with(database, change.from_key)
+    found: Final = await count_values_encrypted_with(database, change.from_key, history_destination=change.to_key)
     if found == 0:
         return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
     log(f"Re-encrypting {found} stored value(s) from the {change.variable} key to the {change.new_key}.")
     migrated: Final = Migrated(
         migrated=await reencrypt_stored_values(database, from_key=change.from_key, to_key=change.to_key) or 0,
-        remaining=await count_values_encrypted_with(database, change.from_key),
+        remaining=await count_values_encrypted_with(database, change.from_key, history_destination=change.to_key),
     )
     another_worker_migrated_everything: Final = migrated == Migrated(migrated=0, remaining=0)
     return NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY if another_worker_migrated_everything else migrated
@@ -495,6 +510,11 @@ def describe_outcome(
             )
         case MigrationFailed(error=SaltKeyStoredInDatabaseError() as refusal):
             return str(refusal)
+        case MigrationFailed(error=UnreadableRevision()):
+            return (
+                f"Neither migration key can open a stored agent revision. Keep {variable} set and verify the "
+                "previous key and saved history before retrying."
+            )
         case MigrationFailed(error=error):
             cause: Final = f"{type(error).__name__}: {error}"[:300]
             return (

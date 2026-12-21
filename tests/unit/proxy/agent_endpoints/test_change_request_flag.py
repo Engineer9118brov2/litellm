@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -134,6 +135,26 @@ def _client(lookups: list[str]) -> TestClient:
     app: Final = FastAPI()
     app.include_router(router)
     return TestClient(app)
+
+
+@pytest.mark.asyncio
+async def test_openapi_tracks_yaml_reload_without_database_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    config: Final = proxy_server.ProxyConfig()
+    path: Final = tmp_path / "config.yaml"
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "app", _client([]).app)
+    monkeypatch.setattr(proxy_server, "general_settings", config.settings)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", str(path))
+    for enabled in (False, True, False):
+        path.write_text(f"general_settings:\n  enable_change_requests: {enabled}\n")
+        await config.get_config()
+        assert change_requests_enabled() is enabled
+        assert ("/v1/change_requests" in proxy_server.get_openapi_schema()["paths"]) is enabled
 
 
 def _unreadable_settings() -> Mapping[str, object]:

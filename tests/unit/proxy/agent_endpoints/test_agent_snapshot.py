@@ -93,6 +93,13 @@ def test_configurations_compare_by_json_type_and_ignore_empty_headers(
 ) -> None:
     pair: Final = tuple(AgentSnapshot.from_mapping({"agent_name": "a", **given}) for given in (left, right))
     assert same_configuration(*pair) is same
+    assert (pair[0] == pair[1]) is same
+    assert (len(set(pair)) == 1) is same
+
+
+def test_a_snapshot_rejects_a_numeric_enabled_flag_even_when_constructed_directly() -> None:
+    with pytest.raises(TypeError, match="enabled"):
+        AgentSnapshot("a", enabled=1)  # pyright: ignore[reportArgumentType]  # invalid input under test
 
 
 def test_a_snapshot_cannot_be_changed_through_itself_or_its_source() -> None:
