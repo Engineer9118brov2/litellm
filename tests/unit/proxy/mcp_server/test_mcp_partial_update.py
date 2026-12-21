@@ -910,6 +910,8 @@ def _mock_toolset_prisma():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["lock", "read", "write", "commit"])
 async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(failure: str) -> None:
+    from typing import Final
+
     from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
     from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
 
