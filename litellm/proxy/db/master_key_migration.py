@@ -114,7 +114,7 @@ async def _count_in(
 ) -> int:
     found = 0  # rebind-ok: running total, so that only one page of rows is held at a time
     async for row in _rows_of(database, column):
-        stored: Final = _STORED_VALUE.validate_python(row[column.column])
+        stored = _STORED_VALUE.validate_python(row[column.column])
         if column == _HISTORY_COLUMN and history_destination is not None:
             if isinstance(stored, str) and opens(stored, history_destination):
                 continue
