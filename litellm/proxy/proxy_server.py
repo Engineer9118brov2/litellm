@@ -6643,6 +6643,8 @@ class ProxyConfig:
             )
         )
         self._apply_resolved_runtime_settings(config)
+        if self.settings is current_general_settings():
+            _sync_change_requests_openapi_cache(self.settings)
 
         self.update_config_state(config=config)
 
