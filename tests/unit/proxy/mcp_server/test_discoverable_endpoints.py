@@ -32,6 +32,11 @@ if TYPE_CHECKING:
     from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer
 
 
+@pytest.fixture(autouse=True)
+def _catalog_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+
+
 class _BridgeRegistrationPayload(TypedDict, total=False):
     client_name: ReadOnly[str]
     grant_types: ReadOnly[list[str]]

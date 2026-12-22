@@ -47,11 +47,16 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
-from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
+
+
+@pytest.fixture(autouse=True)
+def _catalog_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
 
 
 def generate_mock_mcp_server_db_record(

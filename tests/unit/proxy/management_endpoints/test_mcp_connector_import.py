@@ -10,6 +10,11 @@ from litellm.proxy.management_endpoints.mcp_connector_import import (
 from litellm.types.mcp import MCPAuth, MCPTransport
 
 
+@pytest.fixture(autouse=True)
+def _catalog_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+
+
 def _single(payload: dict) -> ConvertedConnector | ConnectorConversionError:
     results = convert_connector_entries(MCPConnectorImportRequest.model_validate(payload))
     assert len(results) == 1

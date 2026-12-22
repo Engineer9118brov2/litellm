@@ -25,6 +25,11 @@ from litellm.proxy.mcp_server.db import (
 from litellm.types.mcp_server.mcp_server_manager import PinnedMCPTool
 
 
+@pytest.fixture(autouse=True)
+def _catalog_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+
+
 def _credentials_cleared(value) -> bool:
     """The clear sentinel after the edge translation: prisma Json(None) (SQL null) or a bare None."""
     return value is None or (isinstance(value, Json) and getattr(value, "data", "x") is None)
