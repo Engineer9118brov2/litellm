@@ -14,8 +14,8 @@
 //! builds the call's details from the response's `_hidden_params`, which a `/v1/messages`
 //! response only carries for a stream, so the api base and the callback duration of a complete
 //! Messages response are not sent. Its provider's headers are, since Python reads them off the
-//! call's logging object. An OCR response carries hidden params, but its provider headers are
-//! never copied in, so only its error response sends them.
+//! call's logging object. An OCR or Decisions response carries hidden params, but its provider
+//! headers are never copied in, so only its error response sends them.
 
 use std::time::Instant;
 
@@ -363,6 +363,15 @@ fn api_base(base: &str) -> String {
     base.split('?').next().unwrap_or_default().to_owned()
 }
 
+/// Whether the route's response objects carry `_hidden_params` and its errors go through
+/// `handle_llm_api_exception`, neither of which a complete `/v1/messages` call has.
+fn carries_hidden_params(call_type: Option<CallType>) -> bool {
+    matches!(
+        call_type,
+        Some(CallType::Aocr | CallType::Adecisions | CallType::Asystemone)
+    )
+}
+
 /// The call's details on a served response, `now` being when its head is written.
 ///
 /// The response duration runs from the record's start to the provider's response head for a
@@ -375,7 +384,7 @@ fn api_base(base: &str) -> String {
 /// not sent for a response no provider was asked for, such as a cache hit.
 fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
     let stream = entries.stream_response;
-    let hidden = stream || entries.call_type == Some(CallType::Aocr);
+    let hidden = stream || carries_hidden_params(entries.call_type);
     let attempt = entries.attempt.as_ref();
     let deployment = entries.served_deployment.as_ref();
     let end = attempt
@@ -497,21 +506,26 @@ fn breakdown(receipt: &Receipt) -> Vec<(&'static str, Option<f64>)> {
 }
 
 /// The headers the proxy's handler adds to a response that ended on `error`: a zero response
-/// cost, the timeout of the provider attempt that raised it, and on OCR, whose errors go through
-/// `handle_llm_api_exception`, the provider's own headers. `/v1/messages` builds its error
-/// headers without them.
+/// cost, the timeout of the provider attempt that raised it, the model of a Decisions call, and on
+/// OCR and Decisions, whose errors go through `handle_llm_api_exception`, the provider's own
+/// headers. `/v1/messages` builds its error headers without them.
 fn error_details(call_type: Option<CallType>, error: &ErrorResponse) -> Vec<(String, String)> {
     if !error.in_handler {
         return Vec::new();
     }
     let mut out = vec![(RESPONSE_COST.to_owned(), "0".to_owned())];
+    if let Some(model) = &error.model
+        && matches!(call_type, Some(CallType::Adecisions | CallType::Asystemone))
+    {
+        out.push(("x-litellm-model-name".to_owned(), model.clone()));
+    }
     if let Some(timeout) = error.timeout {
         out.push((
             "x-litellm-timeout".to_owned(),
             float_repr(timeout.as_secs_f64()),
         ));
     }
-    if call_type == Some(CallType::Aocr) {
+    if carries_hidden_params(call_type) {
         out.extend(error_provider_headers(&error.provider_headers));
     }
     present(out)
@@ -1038,6 +1052,23 @@ mod tests {
         &[
             ("x-litellm-response-cost", "0"),
             ("x-litellm-timeout", "2.5"),
+            ("llm_provider-x-request-id", "x1"),
+            ("request-id", "x1"),
+        ]
+    )]
+    #[case::a_decisions_provider_error(
+        CallType::Asystemone,
+        ErrorResponse {
+            in_handler: true,
+            model: Some("openai/gpt-6-luna".to_owned()),
+            timeout: Some(Duration::from_secs(600)),
+            provider_headers: vec![("x-request-id".to_owned(), "x1".to_owned())],
+            ..ErrorResponse::default()
+        },
+        &[
+            ("x-litellm-response-cost", "0"),
+            ("x-litellm-model-name", "openai/gpt-6-luna"),
+            ("x-litellm-timeout", "600.0"),
             ("llm_provider-x-request-id", "x1"),
             ("request-id", "x1"),
         ]

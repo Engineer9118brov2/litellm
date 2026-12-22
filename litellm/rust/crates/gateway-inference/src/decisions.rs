@@ -67,6 +67,9 @@ pub const SYSTEMONE_FIELDS: [&str; 7] = [
 /// The request options some providers read and the others are not sent
 pub use litellm_llms::bivia::decisions::transformation::PROVIDER_REQUEST_FIELDS;
 
+/// `COMPLETION_HTTP_FALLBACK_SECONDS`, what Python gives a call nothing else sets a timeout for
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// The client headers the proxy forwards to TypeSafe alone
 const TYPESAFE_DANGER_ZONE_HEADER_PREFIX: &str = "typesafe-danger-zone-";
 
@@ -208,7 +211,8 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                 attempt.timeout,
                 false,
                 self.gateway.messages_settings.request_timeout(),
-            ),
+            )
+            .or(Some(DEFAULT_REQUEST_TIMEOUT)),
             caller_drop_params: routing::caller_drops_params(drop_params, deployment),
             drop_params: routing::drops_params(
                 self.gateway.messages_settings.global_drop_params,
@@ -365,17 +369,25 @@ fn deployment_capabilities(deployment: &Deployment) -> DeploymentCapabilities {
     }
 }
 
-/// What the model catalog says about the deployment's model, read under `provider/model` first
-/// and the bare model second, as Python's model info lookup reads it
-fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> CatalogFacts {
+/// The catalog's row of a deployment's model, read under `provider/model` first and the bare model
+/// second, as Python's model info lookup reads it
+pub(crate) fn catalog_row<'a>(
+    catalog: &'a Catalog,
+    model: &str,
+    provider: Option<&str>,
+) -> Option<&'a Map<String, Value>> {
     let bare = model
         .split_once('/')
         .filter(|(prefix, _)| Some(*prefix) == provider)
         .map_or(model, |(_, rest)| rest);
-    let Some(fields) = provider
+    provider
         .and_then(|provider| catalog.get(&format!("{provider}/{bare}")))
         .or_else(|| catalog.get(bare))
-    else {
+}
+
+/// What the model catalog says about the deployment's model
+fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> CatalogFacts {
+    let Some(fields) = catalog_row(catalog, model, provider) else {
         return CatalogFacts::default();
     };
     let flag = |name: &str| fields.get(name).and_then(Value::as_bool).unwrap_or(false);
@@ -424,6 +436,21 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
         Some(logged_usage(counts))
     }
 
+    fn usage_extra(output: &DecisionsReply) -> Map<String, Value> {
+        match &output.body {
+            DecisionsResponseBody::SystemOne(body) => body
+                .usage
+                .as_ref()
+                .map(|usage| usage.extra.clone())
+                .unwrap_or_default(),
+            DecisionsResponseBody::OpenAi(_) => Map::new(),
+        }
+    }
+
+    fn api_base(output: &DecisionsReply) -> Option<&str> {
+        Some(&output.api_base)
+    }
+
     /// Neither Decisions format answers with an id
     fn response_id(_output: &DecisionsReply) -> Option<String> {
         None
@@ -434,7 +461,11 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
     }
 
     fn configured_timeout<G: Host>(gateway: &Gateway<G>, _: &str) -> Option<Duration> {
-        gateway.messages_settings.request_timeout()
+        gateway
+            .messages_settings
+            .request_timeout()
+            .or(gateway.router.settings().timeout)
+            .or(Some(DEFAULT_REQUEST_TIMEOUT))
     }
 
     fn render(output: DecisionsReply, reported: ReportedModel<'_>) -> Result<Response, Error> {
