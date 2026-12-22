@@ -3596,10 +3596,11 @@ if MCP_AVAILABLE:
         return _get_current_session()
 
     def _is_single_server_scoped_endpoint(scope: Mapping[str, object], path: str) -> bool:
-        original_path: Final = scope.get("_original_path")
-        if isinstance(original_path, str) and "," in original_path:
-            return False
-        if "," in path:
+        from litellm.proxy.mcp_server.catalog import is_single_server_prefix_removal_enabled
+
+        if is_single_server_prefix_removal_enabled() and any(
+            "," in str(candidate) for candidate in (scope.get("_original_path"), path)
+        ):
             return False
         return len(_get_mcp_servers_in_path(path) or []) == 1
 

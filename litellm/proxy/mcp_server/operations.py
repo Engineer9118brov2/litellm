@@ -2738,12 +2738,17 @@ async def _execute_mcp_tool(
         if effective_prefer_exact_upstream_name and mcp_server is not None and not resolved_name_is_prefixed
         else global_mcp_tool_registry.get_tool(name)
     )
+    from litellm.proxy.mcp_server.catalog import is_single_server_prefix_removal_enabled
+
+    expected_server_id: Final = (
+        mcp_server.server_id if mcp_server and is_single_server_prefix_removal_enabled() else None
+    )
     checked_server: Final = mcp_server or _server_named(allowed_mcp_servers, server_name)
     call_guardrails: Final = (
         global_mcp_server_manager.guardrails_for_tool_call(
             server_name,
             original_tool_name,
-            expected_server_id=mcp_server.server_id,
+            expected_server_id=expected_server_id,
         )
         if mcp_server and not local_tool
         else tuple(checked_server.guardrails or ())
@@ -2857,7 +2862,7 @@ async def _execute_mcp_tool(
             input_responses=input_responses,
             request_state=request_state,
             incoming_bearer_token=incoming_bearer_token,
-            expected_server_id=mcp_server.server_id,
+            expected_server_id=expected_server_id,
         )
         response = await (
             url_elicitation_as_error_result(managed_execution)
@@ -3785,7 +3790,12 @@ async def mcp_get_prompt(
             detail="User not allowed to get this prompt.",
         )
 
-    original_prompt_name, candidate_server = _resolve_prompt_target(name, mcp_servers, allowed_mcp_servers)
+    from litellm.proxy.mcp_server.catalog import is_single_server_prefix_removal_enabled
+
+    prefix_removal_enabled: Final = is_single_server_prefix_removal_enabled()
+    original_prompt_name, candidate_server = _resolve_prompt_target(
+        name, mcp_servers if prefix_removal_enabled else None, allowed_mcp_servers
+    )
 
     server: Final = await _caller_view_if_admitted(
         candidate_server,
@@ -3807,12 +3817,10 @@ async def mcp_get_prompt(
         user_api_key_auth=user_api_key_auth,
     )
 
-    from litellm.proxy.mcp_server.catalog import is_single_server_prefix_removal_enabled
-
     await _enforce_mcp_server_rate_limit(user_api_key_auth, server)
     prefer_exact_prompt_name: Final = (
         scoped_server_endpoint
-        and is_single_server_prefix_removal_enabled()
+        and prefix_removal_enabled
         and mcp_servers is not None
         and len(mcp_servers) == 1
         and len(allowed_mcp_servers) == 1

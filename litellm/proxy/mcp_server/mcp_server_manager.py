@@ -7909,6 +7909,8 @@ class MCPServerManager:
         if expected_server is not None:
             if is_mcp_stdio_blocked(expected_server.transport):
                 raise HTTPException(status_code=403, detail=MCP_STDIO_DISABLED_MESSAGE)
+            if not self.server_exposes_tool(expected_server, name):
+                raise ValueError(f"Tool {name} not found")
             return expected_server
         matched: Final = self.get_mcp_server_from_tool_name(add_server_prefix_to_name(name, server_name))
         if matched is not None and matched.server_id == expected_server_id:

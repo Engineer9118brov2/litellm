@@ -12930,10 +12930,14 @@ def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() ->
 async def test_mcp_get_prompt_single_scoped_server_accepts_bare_and_prefixed_names(
     requested_name: str,
     expected_upstream_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from mcp.types import GetPromptResult, PromptMessage, TextContent
 
+    from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import operations
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
     from litellm.proxy.mcp_server.mcp_server_manager import MCPClient
 
     server: Final = MCPServer(
@@ -13052,10 +13056,15 @@ async def test_execute_mcp_tool_resolves_bare_openapi_tool_in_local_registry() -
 
 
 @pytest.mark.asyncio
-async def test_handle_mcp_tool_call_routes_bare_tool_name_on_single_scoped_server() -> None:
+async def test_handle_mcp_tool_call_routes_bare_tool_name_on_single_scoped_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from mcp.types import CallToolResult, TextContent
 
+    from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import operations, tool_search
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
     from litellm.proxy.mcp_server.tool_registry import MCPTool as RegisteredMCPTool
 
     server: Final = MCPServer(
@@ -13066,6 +13075,9 @@ async def test_handle_mcp_tool_call_routes_bare_tool_name_on_single_scoped_serve
         url="https://docs.example.com/mcp",
         spec_path="/tmp/docs.yaml",
         allow_all_keys=True,
+    )
+    monkeypatch.setitem(
+        operations.global_mcp_server_manager.tool_name_to_mcp_server_name_mapping, "search_docs", "docs"
     )
     caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
     called_with: Final[list[dict[str, object]]] = []
@@ -13099,7 +13111,8 @@ async def test_handle_mcp_tool_call_routes_bare_tool_name_on_single_scoped_serve
     assert result.content[0].text == "ok"
 
 
-def test_get_scoped_server_endpoint_reads_snapshot_and_active_context() -> None:
+@pytest.mark.asyncio
+async def test_get_scoped_server_endpoint_reads_snapshot_and_active_context() -> None:
     from starlette.requests import Request
 
     from litellm.proxy.mcp_server import server as gateway
@@ -13731,9 +13744,13 @@ async def test_execute_mcp_tool_exact_native_remote_tool_does_not_invoke_ownerle
     assert result.content[0].text == "remote:admin-read"
 
 
-def test_is_single_server_scoped_endpoint_rejects_csv_original_path() -> None:
+def test_is_single_server_scoped_endpoint_rejects_csv_original_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import server as mcp_server_module
 
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
     assert mcp_server_module._is_single_server_scoped_endpoint({"_original_path": "/docs/mcp"}, "/mcp/docs") is True
     assert mcp_server_module._is_single_server_scoped_endpoint({}, "/mcp/docs") is True
     assert (
@@ -14059,6 +14076,7 @@ def test_resolve_mcp_server_for_tool_call_cannot_escape_expected_server_id() -> 
     manager.registry[docs_server.server_id] = docs_server
     manager.registry[nested_server.server_id] = nested_server
     manager.tool_name_to_mcp_server_name_mapping["docs-docs-read"] = "docs-docs"
+    manager.tool_name_to_mcp_server_name_mapping["docs-read"] = "docs"
 
     resolved: Final = manager._resolve_expected_mcp_server_for_tool_call(
         docs_server.server_id,
@@ -14140,3 +14158,234 @@ def test_partial_tool_listing_returns_unknown_for_unlisted_tool() -> None:
         is_complete=True,
     )
     assert manager.has_recorded_upstream_tool(server, "docs-search") is False
+
+
+def _default_setting_alpha(monkeypatch: pytest.MonkeyPatch) -> tuple[MCPServer, AsyncMock]:
+    """Server ``alpha`` lists ``echo`` and prompt ``hello``; its upstream would run anything."""
+    from mcp.types import GetPromptResult
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.delitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", raising=False)
+    server: Final = MCPServer(
+        server_id="srv-alpha",
+        name="alpha",
+        alias="alpha",
+        transport=MCPTransport.http,
+        url="https://alpha.example.com/mcp",
+        allow_all_keys=True,
+    )
+    global_mcp_server_manager.registry[server.server_id] = server
+    client: Final = _listing_client()
+    client.list_tools_result.return_value = ListToolsResult(tools=[Tool(name="echo", inputSchema={"type": "object"})])
+    client.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ran")])
+    client.get_prompt.return_value = GetPromptResult(messages=[])
+    monkeypatch.setattr(global_mcp_server_manager, "create_mcp_client", AsyncMock(return_value=client))
+    return server, client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["hidden", "alpha-hidden"])
+async def test_default_setting_refuses_a_tool_the_server_does_not_list(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _, client = _default_setting_alpha(monkeypatch)
+
+    with pytest.raises(ValueError, match="Tool hidden not found"):
+        await mcp_operations.call_mcp_tool(
+            name=name, arguments={}, user_api_key_auth=UserAPIKeyAuth(api_key="test-key"), mcp_servers=["alpha"]
+        )
+
+    client.call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prefix_removal_refuses_an_unlisted_tool_and_runs_a_listed_one_on_a_cold_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    _, client = _default_setting_alpha(monkeypatch)
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    async def call(name: str) -> object:
+        return await mcp_operations.call_mcp_tool(
+            name=name,
+            arguments={},
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key"),
+            mcp_servers=["alpha"],
+            scoped_server_endpoint=True,
+        )
+
+    await call("echo")
+    with pytest.raises(ValueError, match="Tool hidden not found"):
+        await call("hidden")
+
+    assert client.call_tool.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_default_setting_refuses_a_bare_prompt_name_on_a_single_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, client = _default_setting_alpha(monkeypatch)
+
+    with pytest.raises(HTTPException) as refused:
+        await mcp_operations.mcp_get_prompt(
+            name="hello", user_api_key_auth=UserAPIKeyAuth(api_key="test-key"), mcp_servers=["alpha"]
+        )
+
+    assert refused.value.status_code == 403
+    client.get_prompt.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "error"), [("hidden", "Tool 'hidden' not found"), ("beta-echo", "User not allowed to call this tool")]
+)
+async def test_default_setting_virtual_tool_call_refuses_names_the_scoped_server_does_not_list(
+    monkeypatch: pytest.MonkeyPatch, name: str, error: str
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.tool_search import handle_mcp_tool_call
+
+    server, client = _default_setting_alpha(monkeypatch)
+    beta: Final = server.model_copy(update={"server_id": "srv-beta", "name": "beta", "alias": "beta"})
+    global_mcp_server_manager.registry[beta.server_id] = beta
+    global_mcp_server_manager.tool_name_to_mcp_server_name_mapping["beta-echo"] = "beta"
+
+    with pytest.raises((HTTPException, ValueError), match=error):
+        await handle_mcp_tool_call(
+            tool_name=name,
+            arguments={},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            mcp_servers=["alpha"],
+        )
+
+    client.call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_default_setting_names_the_server_on_a_trailing_comma_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+
+    _default_setting_alpha(monkeypatch)
+    reported: Final[list[str]] = []
+
+    async def authenticate(*_: object) -> tuple[UserAPIKeyAuth, None, list[str], None, None, None]:
+        return UserAPIKeyAuth(api_key="test-key"), None, ["alpha"], None, None, None
+
+    async def receive() -> Message:
+        body: Final = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": LATEST_HANDSHAKE_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "client", "version": "1"},
+            },
+        }
+        return {"type": "http.request", "body": json.dumps(body).encode()}
+
+    async def dispatch(*_: object) -> None:
+        reported.append(gateway.server.create_initialization_options().server_name)
+
+    session_manager: Final = SimpleNamespace(handle_request=dispatch, _server_instances={})
+    monkeypatch.setattr(gateway, "_SESSION_MANAGERS_INITIALIZED", True)
+    monkeypatch.setattr(gateway, "extract_mcp_auth_context", authenticate)
+    monkeypatch.setattr(gateway, "session_manager_stateless", session_manager)
+    monkeypatch.setattr(gateway, "session_manager_stateful", session_manager)
+    await gateway.handle_streamable_http_mcp(
+        {"type": "http", "method": "POST", "path": "/mcp/alpha,", "headers": []}, receive, AsyncMock()
+    )
+
+    assert reported == ["alpha"]
+
+
+@pytest.mark.asyncio
+async def test_blocked_stdio_server_is_refused_when_the_call_is_pinned_to_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    monkeypatch.delenv("LITELLM_ENABLE_MCP_STDIO", raising=False)
+    server: Final = MCPServer(
+        server_id="srv-local", name="local", alias="local", transport=MCPTransport.stdio, command="python", args=[]
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    with pytest.raises(HTTPException) as call_refused:
+        manager.guardrails_for_tool_call("local", "echo", expected_server_id=server.server_id)
+    with pytest.raises(HTTPException) as listing_refused:
+        await manager.get_prompts_from_server(server, user_api_key_auth=None, raise_on_error=True)
+
+    assert (call_refused.value.status_code, listing_refused.value.status_code) == (403, 403)
+
+
+def test_exact_name_price_applies_only_to_a_single_server_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import MCP_ADMISSION_SCOPE_KEY, is_zero_cost_mcp_tool_call
+    from litellm.proxy.mcp_server import mcp_server_manager
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    manager: Final = MCPServerManager()
+    for name, costs in (("docs", {"read": 0.0, "docs-read": 1.5}), ("wiki", {})):
+        manager.registry[name] = MCPServer(
+            server_id=name,
+            name=name,
+            alias=name,
+            transport=MCPTransport.http,
+            url=f"https://{name}.example.com/mcp",
+            mcp_info={"mcp_server_cost_info": {"default_cost_per_query": 0.0, "tool_name_to_cost_per_query": costs}},
+        )
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    def is_free(route: str, *scope: str) -> bool:
+        params: Final = {"name": "docs-read", "arguments": {}}
+        return is_zero_cost_mcp_tool_call(
+            route, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params, MCP_ADMISSION_SCOPE_KEY: scope}
+        )
+
+    assert is_free("/mcp/docs", "docs") is False
+    assert is_free("/mcp/docs,wiki", "docs", "wiki") is True
+
+
+def test_a_listing_by_one_caller_says_nothing_about_another(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs", name="docs", alias="docs", transport=MCPTransport.http, url="https://docs.example.com/mcp"
+    )
+    manager: Final = MCPServerManager()
+    monkeypatch.setattr(manager, "_listed_tools_identity", lambda _server, caller: caller)
+    manager._listed_tools_by_server_id[server.server_id] = {"alice": {"docs-read": None}}
+
+    assert manager.has_recorded_upstream_tool(server, "docs-read", caller="alice") is True
+    assert manager.has_recorded_upstream_tool(server, "docs-read", caller="bob") is None
+
+
+@pytest.mark.asyncio
+async def test_prompt_error_other_than_not_found_is_not_retried_under_the_old_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import INTERNAL_ERROR, ListPromptsResult, Prompt
+
+    from litellm.proxy import proxy_server
+
+    _, client = _default_setting_alpha(monkeypatch)
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+    client.list_prompts_result.return_value = ListPromptsResult(prompts=[Prompt(name="hello")])
+    client.get_prompt.side_effect = MCPError(INTERNAL_ERROR, "upstream is down")
+
+    with pytest.raises(MCPError, match="upstream is down"):
+        await mcp_operations.mcp_get_prompt(
+            name="alpha-hello",
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key"),
+            mcp_servers=["alpha"],
+            scoped_server_endpoint=True,
+        )
+
+    assert client.get_prompt.await_count == 1

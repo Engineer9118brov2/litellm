@@ -926,12 +926,13 @@ async def handle_mcp_tool_call(
 
         raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
 
-    scoped_server: Final = single_scoped_server(mcp_servers, allowed_mcp_servers)
+    scoped_server: Final = (
+        single_scoped_server(mcp_servers, allowed_mcp_servers) if is_single_server_prefix_removal_enabled() else None
+    )
     effective_server_id: Final = requested_server_id or (scoped_server.server_id if scoped_server is not None else None)
     prefer_exact_upstream_name: Final = (
         scoped_server_endpoint
         and not mcp_proxy_mode
-        and is_single_server_prefix_removal_enabled()
         and scoped_server is not None
         and mcp_servers is not None
         and len(mcp_servers) == 1
