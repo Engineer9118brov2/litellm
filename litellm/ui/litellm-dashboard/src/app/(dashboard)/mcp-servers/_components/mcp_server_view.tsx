@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { mcpServersKeys } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,7 @@ import { MCPToolsViewer } from ".";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import MCPServerEdit, { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
+import { changedKeys } from "./editServerChanges";
 import { MCPServerUserCredentialsPanel } from "./MCPServerUserCredentialsPanel";
 import { getSecureItem } from "@/utils/secureStorage";
 import { isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
@@ -53,6 +55,28 @@ function isReturningFromEditOAuth(isProxyAdmin: boolean, serverId: string): bool
   }
 }
 
+const listAnnotations = new Set(["teams", "status", "last_health_check", "health_check_error", "has_user_credential"]);
+
+function savedListRow(current: MCPServer, saved: MCPServer, submitted: MCPServer): MCPServer {
+  if (current.server_id !== saved.server_id) return current;
+  const savedTime = Date.parse(saved.updated_at);
+  const currentTime = Date.parse(current.updated_at);
+  if (savedTime < currentTime) return current;
+  if (current !== submitted && !(savedTime > currentTime)) {
+    const refreshed = changedKeys({ ...current }, { ...submitted });
+    if (refreshed.some((key) => !listAnnotations.has(key))) return current;
+  }
+  const keptByok = current.is_byok && saved.is_byok;
+  return {
+    ...saved,
+    teams: current.teams ?? saved.teams,
+    status: current.status ?? saved.status,
+    last_health_check: current.last_health_check ?? saved.last_health_check,
+    health_check_error: current.health_check_error ?? saved.health_check_error,
+    has_user_credential: saved.has_user_credential ?? (keptByok ? current.has_user_credential : null),
+  };
+}
+
 export const MCPServerView: React.FC<MCPServerViewProps> = ({
   mcpServer,
   onBack,
@@ -84,7 +108,14 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const showStdioBanner = mcpServer.transport === TRANSPORT.STDIO && !stdioEnabled && !editFormShowsStdioBanner;
   const canRevokeUserCredentials = userRole !== null && isProxyAdminRole(userRole) && !isViewOnly;
 
+  const sameSession = captureProxySession();
   const handleSuccess = (updated: MCPServer) => {
+    if (sameSession() && updated.server_id === mcpServer.server_id) {
+      const submitted = existingServers?.find((server) => server.server_id === updated.server_id) ?? mcpServer;
+      queryClient.setQueryData<MCPServer[]>(mcpServersKeys.list(), (servers) =>
+        servers?.map((server) => savedListRow(server, updated, submitted)),
+      );
+    }
     void queryClient.invalidateQueries({ queryKey: mcpServersKeys.all });
     void queryClient.invalidateQueries({ queryKey: ["mcpTools", updated.server_id] });
     setEditing(false);
