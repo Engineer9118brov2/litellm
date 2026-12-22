@@ -1,6 +1,7 @@
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from http import HTTPStatus
 from typing import Final, Protocol, TypeVar
 
@@ -856,8 +857,44 @@ async def call_with_db_reconnect_retry(
         return await coro_factory()
 
 
+class CommitOutcomeUnknownError(Exception):
+    """The connection was lost while COMMIT was in flight, so the transaction may have applied."""
+
+
+_TransactionT = TypeVar("_TransactionT")
+
+
+def _commit_reply_was_lost(e: Exception) -> bool:
+    return not db_write_never_sent(e) and (
+        PrismaDBExceptionHandler.is_database_transport_error(e)
+        or PrismaDBExceptionHandler.is_database_lifecycle_error(e)
+        or PrismaDBExceptionHandler.is_prisma_engine_internal_error(e)
+    )
+
+
+@asynccontextmanager
+async def transaction_reporting_lost_commits(
+    transaction_manager: AbstractAsyncContextManager[_TransactionT],
+) -> AsyncGenerator[_TransactionT]:
+    """``transaction_manager``, raising ``CommitOutcomeUnknownError`` when the connection drops during COMMIT.
+
+    Prisma reports a session lost mid-statement and one lost mid-COMMIT with the same P1017, yet only the first
+    proves a rollback, so the phase has to be recorded here."""
+    committing = False  # rebind-ok: flips once the caller's statements have all been answered
+    try:
+        async with transaction_manager as transaction:
+            yield transaction
+            committing = True  # rebind-ok: the body ended without raising, so only COMMIT is left
+    except Exception as e:
+        if committing and _commit_reply_was_lost(e):
+            raise CommitOutcomeUnknownError(f"connection lost during COMMIT: {e}") from e
+        raise
+
+
 def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
+    if isinstance(e, CommitOutcomeUnknownError):
+        return False
     if isinstance(e, RustDatabaseFailure):
         return e.requeue_safe
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):

@@ -4321,6 +4321,135 @@ async def test_failed_window_spend_commit_is_requeued_only_when_the_rows_are_pro
     assert db_writer.window_spend_update_queue.update_queue.empty()
 
 
+def _server_closed_the_connection() -> PrismaDataError:
+    return PrismaDataError(
+        data={"user_facing_error": {"error_code": "P1017", "message": "Server has closed the connection.", "meta": {}}}
+    )
+
+
+_CONNECTION_LOSSES: Final = [
+    pytest.param("statement", _server_closed_the_connection(), True, id="connection lost before COMMIT"),
+    pytest.param("commit", _server_closed_the_connection(), False, id="connection lost during COMMIT"),
+    pytest.param(
+        "commit",
+        PrismaDataError(
+            data={
+                "user_facing_error": {
+                    "message": "Error in connector: Error querying the database: FATAL: "
+                    "terminating connection due to administrator command"
+                }
+            }
+        ),
+        False,
+        id="session terminated during COMMIT",
+    ),
+    pytest.param("commit", httpx.ConnectError("refused"), True, id="COMMIT never left the proxy"),
+    pytest.param("commit", _postgres_rejection("40001"), True, id="postgres rolled the COMMIT back"),
+]
+
+
+class _ConnectionLosingDB(_DailySpendFakeDB):
+    """Loses the connection once, either while a statement runs or after the server took the COMMIT."""
+
+    def __init__(self, losing_at: str, failure: Exception) -> None:
+        super().__init__(failing_table=None)
+        self.losing_at: str | None = losing_at
+        self.loss = failure
+
+    def _lose(self, phase: str) -> None:
+        if self.losing_at == phase:
+            self.losing_at = None
+            raise self.loss
+
+    @asynccontextmanager
+    async def _tx(self) -> AsyncIterator["_ConnectionLosingDB"]:
+        yield self
+        self._lose("commit")
+
+
+class _DailyConnectionLosingDB(_ConnectionLosingDB):
+    async def execute_raw(self, query: str, *args: object) -> int:
+        if "LiteLLM_DailyUserSpend" in query:
+            self._lose("statement")
+        return await super().execute_raw(query, *args)
+
+
+class _WindowConnectionLosingDB(_ConnectionLosingDB):
+    @asynccontextmanager
+    async def _batch(self):
+        self._lose("statement")
+        yield self.batcher
+
+
+@pytest.mark.parametrize(("losing_at", "failure", "sent_again"), _CONNECTION_LOSSES)
+@pytest.mark.asyncio
+async def test_daily_spend_is_not_sent_again_when_the_connection_is_lost_during_commit(
+    losing_at: str, failure: Exception, sent_again: bool
+):
+    db_writer = DBSpendUpdateWriter()
+    await db_writer.daily_spend_update_queue.add_update({"user-key": _daily_txn(user_id="user-1")})
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(_DailyConnectionLosingDB(losing_at, failure)),
+        n_retry_times=0,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    assert db_writer.daily_spend_update_queue.update_queue.empty() is not sent_again
+
+
+@pytest.mark.parametrize(("losing_at", "failure", "sent_again"), _CONNECTION_LOSSES)
+@pytest.mark.asyncio
+async def test_window_spend_is_not_sent_again_when_the_connection_is_lost_during_commit(
+    losing_at: str, failure: Exception, sent_again: bool
+):
+    db_writer = DBSpendUpdateWriter()
+    await db_writer.window_spend_update_queue.add_update(
+        build_window_spend_transaction(
+            entity_type="key",
+            entity_id="hashed-token",
+            window_duration="30d",
+            window_start=datetime(2026, 8, 1, tzinfo=timezone.utc),
+            spend=0.5,
+        )
+    )
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(_WindowConnectionLosingDB(losing_at, failure)),
+        n_retry_times=0,
+        proxy_logging_obj=MagicMock(),
+    )
+
+    assert db_writer.window_spend_update_queue.update_queue.empty() is not sent_again
+
+
+@pytest.mark.parametrize(("losing_at", "failure", "sent_again"), _CONNECTION_LOSSES)
+@pytest.mark.asyncio
+async def test_key_spend_from_redis_is_not_restored_when_the_connection_is_lost_during_commit(
+    losing_at: str, failure: Exception, sent_again: bool
+):
+    db_writer = DBSpendUpdateWriter()
+    transactions = _empty_spend_transactions(key_list_transactions={"hashed-token": 0.5})
+    db_writer.redis_update_buffer = AsyncMock()
+    db_writer.redis_update_buffer.get_all_transactions_from_redis_buffer_pipeline = AsyncMock(
+        return_value=(transactions, None, None, None, None, None, None, None)
+    )
+    db_writer.pod_lock_manager = AsyncMock()
+    db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
+    db = _WindowConnectionLosingDB(losing_at, failure)
+    db.batcher = MagicMock()
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_with_redis(
+        prisma_client=_WindowSpendFakePrisma(db), n_retry_times=0, proxy_logging_obj=proxy_logging_obj
+    )
+
+    assert db_writer.redis_update_buffer.restore_transactions_to_redis.await_count == int(sent_again)
+
+
 @pytest.mark.asyncio
 async def test_commit_spend_updates_to_db_does_not_stamp_key_settings_updated_at():
     """Spend flushes must leave settings_updated_at alone, or it decays into
