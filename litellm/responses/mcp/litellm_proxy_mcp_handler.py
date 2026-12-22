@@ -17,7 +17,7 @@ from typing_extensions import Unpack
 
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
-from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG, MCP_ALL_TOOLS_WILDCARD
+from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG, MCP_ALL_TOOLS_WILDCARD, REDACTED_BY_LITELLM
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
@@ -29,6 +29,9 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.redact_messages import (
+    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+)
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
 from litellm.proxy.mcp_server.utils import (
@@ -146,6 +149,27 @@ async def _served_mcp_path_names(
 ) -> frozenset[str]:
     names: Final = frozenset(name for name in map(proxy_path_mcp_name, tools) if name is not None)
     return await served_names(names) if names else frozenset[str]()
+
+
+def _result_to_log(
+    result: "CallToolResult", tool_logging_obj: LiteLLMLoggingObj, request_logging_obj: object
+) -> "CallToolResult":
+    """A failed call is logged under the tool's own error text, which message redaction does not reach, so the
+    text is replaced when the tool call or the request that made it redacts messages. Key, team and request-body
+    settings are only on the request's logging object."""
+    from mcp.types import CallToolResult, TextContent
+
+    if result.is_error is not True or not (
+        should_redact_message_logging(tool_logging_obj.model_call_details)
+        or (
+            isinstance(request_logging_obj, LiteLLMLoggingObj)
+            and should_redact_message_logging(request_logging_obj.model_call_details)
+        )
+    ):
+        return result
+    redacted: Final = CallToolResult(content=[TextContent(type="text", text=REDACTED_BY_LITELLM)], is_error=True)
+    tool_logging_obj.model_call_details["original_response"] = redacted  # rebind-ok: callbacks read the result here
+    return redacted
 
 
 def _served_tool(tool_name: str, server_name: str) -> tuple[MCPServer | None, str]:
@@ -1034,6 +1058,7 @@ class LiteLLM_Proxy_MCP_Handler:
         guardrail_context: Mapping[str, object] | None = None,
         served_tools: Sequence[MCPTool] | None = None,
         request_trace_id: str | None = None,
+        request_logging_obj: object = None,
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
         from fastapi import HTTPException
@@ -1253,13 +1278,27 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
                     try:
-                        await litellm_logging_obj.async_success_handler(
-                            result=result,
-                            start_time=start_time,
-                            end_time=datetime.now(),
+                        from mcp.types import InputRequiredResult
+
+                        from litellm.proxy.mcp_server.operations import (
+                            log_mcp_tool_result,
+                            suppress_completed_success_logging,
                         )
+
+                        if isinstance(result, InputRequiredResult):
+                            suppress_completed_success_logging(litellm_logging_obj)
+                        else:
+                            with nested_tool_call_failure():
+                                await log_mcp_tool_result(
+                                    litellm_logging_obj,
+                                    _result_to_log(result, litellm_logging_obj, request_logging_obj),
+                                    start_time,
+                                    datetime.now(),
+                                    typed_user_api_key_auth,
+                                    logging_request_data,
+                                )
                     except Exception:
-                        verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
+                        verbose_logger.exception("Failed to log MCP tool call result for %s", tool_name)
 
                 # Format result for inclusion in response
                 result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)

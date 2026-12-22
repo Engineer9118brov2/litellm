@@ -3135,7 +3135,7 @@ async def _fire_mcp_tool_call_logging(
     callbacks.
     """
     checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
-    return await _log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
+    return await log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
 
 
 async def _apply_mcp_result_callbacks(
@@ -3150,7 +3150,7 @@ async def _apply_mcp_result_callbacks(
     )
 
 
-async def _log_mcp_tool_result(
+async def log_mcp_tool_result(
     logging_obj: LiteLLMLoggingObj,
     result: CallToolResult,
     start_time: datetime,
@@ -3311,7 +3311,7 @@ async def call_gateway_native_tool(
     except Exception as error:
         await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
         raise
-    return await _log_mcp_tool_result(
+    return await log_mcp_tool_result(
         logging_obj, refused or checked, start_time, end_time, user_api_key_auth, request_data
     )
 
