@@ -78,20 +78,14 @@ class CloudZeroLogger(CustomLogger):
 
     async def _hourly_usage_data_export(self):
         """
-        Exports the hourly usage data to CloudZero.
-
-        Start time: 1 hour ago
-        End time: current time
+        Exports every day with usage in the last two intervals to CloudZero.
         """
         from datetime import timedelta, timezone
-
-        from litellm.constants import CLOUDZERO_MAX_FETCHED_DATA_RECORDS
 
         current_time_utc: Final = datetime.now(timezone.utc)
         # Mitigates the possibility of missing spend if an hour is skipped due to a restart in an ephemeral environment
         one_hour_ago_utc: Final = current_time_utc - timedelta(minutes=CLOUDZERO_EXPORT_INTERVAL_MINUTES * 2)
         await self.export_usage_data(
-            limit=CLOUDZERO_MAX_FETCHED_DATA_RECORDS,
             operation="replace_hourly",
             start_time_utc=one_hour_ago_utc,
             end_time_utc=current_time_utc,
@@ -110,6 +104,8 @@ class CloudZeroLogger(CustomLogger):
         - Reads data from the DB
         - Transforms the data to the CloudZero format
         - Sends the data to CloudZero
+
+        Rows are stamped with their day's midnight, so "replace_hourly" replaces whole days and is sent whole days.
 
         Args:
             limit: Optional limit on number of records to export
@@ -131,7 +127,12 @@ class CloudZeroLogger(CustomLogger):
             # Initialize database connection and load data
             database: Final = LiteLLMDatabase()
             verbose_logger.debug("CloudZero Logger: Loading usage data from database")
-            data = await database.get_usage_data(limit=limit, start_time_utc=start_time_utc, end_time_utc=end_time_utc)
+            data: Final = await database.get_usage_data(
+                limit=limit,
+                start_time_utc=start_time_utc,
+                end_time_utc=end_time_utc,
+                whole_days=operation == "replace_hourly",
+            )
 
             if data.is_empty():
                 verbose_logger.debug("CloudZero Logger: No usage data found to export")
