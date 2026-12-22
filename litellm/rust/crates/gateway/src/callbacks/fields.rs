@@ -16,7 +16,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_gateway_inference::{
     CallType,
-    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, unix},
+    record::{AttemptRecord, CallFailure, CallState, Charged, Ended, HeadSent, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -356,6 +356,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
             .attempt
             .as_ref()
             .and_then(AttemptRecord::injected_cache),
+        client_left: matches!(entries.failure, Some(CallFailure::ClientDisconnected)),
     })
 }
 
