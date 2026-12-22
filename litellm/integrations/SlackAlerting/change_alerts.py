@@ -31,7 +31,7 @@ class ChangeAlerts:
         self._worker: asyncio.Task[None] | None = None
 
     def enqueue(self, event: AgentChangeEvent) -> None:
-        if not self._sender.alerting or event.event not in self._sender.selected_alert_types():
+        if not self._is_on(event):
             return
         try:
             self._queue.put_nowait(event)
@@ -41,9 +41,14 @@ class ChangeAlerts:
         if self._worker is None or self._worker.done():
             self._worker = Context().run(asyncio.create_task, self._drain())
 
+    def _is_on(self, event: AgentChangeEvent) -> bool:
+        return bool(self._sender.alerting) and event.event in self._sender.selected_alert_types()
+
     async def _drain(self) -> None:
         while not self._queue.empty():
-            await self._deliver(self._queue.get_nowait())
+            event = self._queue.get_nowait()
+            if self._is_on(event):  # it may have been turned off while the event waited
+                await self._deliver(event)
 
     async def _deliver(self, event: AgentChangeEvent) -> None:
         sender: Final = self._sender

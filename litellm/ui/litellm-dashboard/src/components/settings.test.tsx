@@ -215,12 +215,9 @@ describe("Settings", () => {
   describe("agent change alerts", () => {
     const changeAlerts = ["agent_change_proposed", "agent_change_decided"];
     const openWith = async (slack: Record<string, unknown>, response: Record<string, unknown> = {}) => {
-      mockGetCallbacksCall.mockResolvedValue({
-        callbacks: [],
-        available_callbacks: [],
-        alerts: [{ name: "slack", variables: { SLACK_WEBHOOK_URL: null }, alerts_to_webhook: null, ...slack }],
-        ...response,
-      });
+      const alert = { name: "slack", variables: { SLACK_WEBHOOK_URL: null }, alerts_to_webhook: null, ...slack };
+      const callbacks = { callbacks: [], available_callbacks: [], alerts: [alert], ...response };
+      mockGetCallbacksCall.mockResolvedValue(callbacks);
       renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
       const save = screen.getByRole("button", { name: "Save Changes" });
       await waitFor(() => expect(save).toBeEnabled());

@@ -233,6 +233,48 @@ async def test_a_slow_slack_holds_up_no_webhook_and_still_gets_every_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_change_requests_on")
+async def test_an_alert_turned_off_while_it_waits_is_not_sent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
+    answered: Final = asyncio.Event()
+    received: Final[list[int]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        received.append(AgentChangeEvent.model_validate_json(request.content).proposal_id.int)
+        answered.set()
+        return httpx.Response(200)
+
+    respx_mock.post(_WEBHOOK).mock(side_effect=receive)
+    sender: Final = SlackAlerting(alerting=["webhook"])
+    sender.change_alerts.enqueue(_change(1))
+    sender.alert_types = [AlertType.llm_exceptions]
+    for _ in range(3):
+        await asyncio.sleep(0)
+    sender.alert_types = [AgentChangeAlertType.agent_change_proposed]
+    sender.change_alerts.enqueue(_change(2))
+    await asyncio.wait_for(answered.wait(), 5)
+    assert received == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_change_requests_on")
+@pytest.mark.parametrize("cleared", ["", []])
+async def test_a_change_alert_with_a_cleared_webhook_uses_the_default_one(
+    respx_mock: respx.MockRouter, cleared: str | list[str]
+) -> None:
+    route: Final = _webhook(respx_mock)
+    sender: Final = SlackAlerting(alerting=["slack"], batch_size=1)
+    sender.update_values(alert_to_webhook_url={AgentChangeAlertType.agent_change_proposed.value: cleared})
+    await sender.send_alert(
+        message="cleared", level="Low", alert_type=AgentChangeAlertType.agent_change_proposed, alerting_metadata={}
+    )
+    (text,) = _posted_texts(route)
+    assert "cleared" in text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("on", [None, False])
 async def test_change_alerts_are_not_sent_by_default_while_change_requests_are_off(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, on: bool | None

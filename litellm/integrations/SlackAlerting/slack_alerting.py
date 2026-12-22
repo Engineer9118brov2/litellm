@@ -1809,7 +1809,9 @@ Model Info:
 
     def _slack_webhook_url(self, alert_type: AlertType | AgentChangeAlertType) -> str | list[str] | None:
         if self.alert_to_webhook_url is not None and alert_type in self.alert_to_webhook_url:
-            return self.alert_to_webhook_url[alert_type]  # pyright: ignore[reportArgumentType]  # str keys
+            own_url: Final = self.alert_to_webhook_url[alert_type]  # pyright: ignore[reportArgumentType]  # str keys
+            if own_url or not isinstance(alert_type, AgentChangeAlertType):  # a cleared one uses the default URL
+                return own_url
         if self.default_webhook_url is not None:
             return self.default_webhook_url
         return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
