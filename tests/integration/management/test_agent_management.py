@@ -1,7 +1,11 @@
 import json
+import os
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 
+import psycopg
 from integration._support.client import Gateway, Scenario
 from integration._support.database import read_rows
 from integration._support.wire import Reply, Request, wire_server
@@ -145,3 +149,27 @@ def test_agent_reads_redact_credentials_filter_by_key_permission_and_keep_the_st
         assert invoked.json()["result"]["parts"] == [{"kind": "text", "text": "authorized"}], invoked.text
         posts: Final = tuple(item for item in wire.drain() if item.method == "POST")
         assert [post.headers["authorization"] for post in posts] == [f"Bearer {secret}"], posts
+
+
+def test_an_agent_save_waits_for_a_slow_lock_instead_of_failing(gateway: Gateway) -> None:
+    marker: Final = "agentlock" + uuid.uuid4().hex[:12]
+    url: Final = "http://127.0.0.1:9"
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=2) as pool:
+        patched: Final = _register_agent(gateway, scenario, marker + "-patch", url, "first")
+        replaced: Final = _register_agent(gateway, scenario, marker + "-put", url, "second")
+        replacement: Final = {"agent_name": marker + "-put", "agent_card_params": _peer_card(url, marker), "tpm_limit": 8}
+        with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+            holder.execute(
+                'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id = ANY(%s) FOR UPDATE', ([patched, replaced],)
+            )
+            patch: Final = pool.submit(gateway.request, "PATCH", f"/v1/agents/{patched}", {"tpm_limit": 7})
+            put: Final = pool.submit(gateway.request, "PUT", f"/v1/agents/{replaced}", replacement)
+            time.sleep(7)
+            assert not patch.done()
+            assert not put.done()
+        assert patch.result(timeout=30).status_code == 200, patch.result().text
+        assert put.result(timeout=30).status_code == 200, put.result().text
+        assert read_rows(
+            'SELECT agent_id, tpm_limit FROM "LiteLLM_AgentsTable" WHERE agent_id = ANY(%s) ORDER BY tpm_limit',
+            ([patched, replaced],),
+        ) == [{"agent_id": patched, "tpm_limit": 7}, {"agent_id": replaced, "tpm_limit": 8}]

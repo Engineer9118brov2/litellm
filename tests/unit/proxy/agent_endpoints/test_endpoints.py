@@ -202,7 +202,7 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     )
 
     @asynccontextmanager
-    async def _tx():
+    async def _tx(**_limits: object):
         yield database
 
     database.tx = _tx

@@ -2,7 +2,8 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from datetime import datetime, timezone
+from contextlib import AbstractAsyncContextManager
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
 
@@ -47,6 +48,11 @@ if TYPE_CHECKING:
     from prisma.types import LiteLLM_RetiredAgentIdentityWhereUniqueInput
 
     from litellm.proxy.db.prisma_client import PrismaTransaction
+
+
+# A save waits for a busy database instead of failing. The first limit is LiteLLM's default pool timeout.
+_WRITE_MAX_WAIT: Final = timedelta(seconds=60)
+_WRITE_TIMEOUT: Final = timedelta(minutes=2)
 
 
 class AgentObjectPermissionRecord(Protocol):
@@ -254,6 +260,10 @@ def _binding_cache_keys(identity: _BoundIdentity) -> tuple[tuple[str, str, str],
     if isinstance(identity, _HasWorkloadPrincipal) and identity.workload_principal_id:
         return (primary, (identity.provider, identity.tenant_id, identity.workload_principal_id))
     return (primary,)
+
+
+def _write_transaction(client: PrismaClient) -> "AbstractAsyncContextManager[PrismaTransaction]":
+    return client.db.tx(max_wait=_WRITE_MAX_WAIT, timeout=_WRITE_TIMEOUT)
 
 
 class AgentWriteEffects(NamedTuple):
@@ -725,7 +735,7 @@ class AgentRegistry:
         created_by: str,
         agent_id: str | None = None,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
+        async with _write_transaction(prisma_client) as tx:
             written, effects = await self.add_agent_in_transaction(agent, tx, created_by, agent_id)
         await effects.run_after_commit()
         return written
@@ -817,7 +827,7 @@ class AgentRegistry:
             return written, AgentWriteEffects(_binding_keys(written.identity))
 
     async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
-        async with prisma_client.db.tx() as tx:
+        async with _write_transaction(prisma_client) as tx:
             deleted, effects = await self.delete_agent_in_transaction(agent_id, tx)
         await effects.run_after_commit()
         return deleted
@@ -872,7 +882,7 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
-        async with prisma_client.db.tx() as tx:
+        async with _write_transaction(prisma_client) as tx:
             written, effects = await self.patch_agent_in_transaction(agent_id, agent, tx, updated_by)
         await effects.run_after_commit()
         return written
@@ -955,7 +965,7 @@ class AgentRegistry:
         prisma_client: PrismaClient,
         updated_by: str,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
+        async with _write_transaction(prisma_client) as tx:
             written, effects = await self.update_agent_in_transaction(agent_id, agent, tx, updated_by)
         await effects.run_after_commit()
         return written
