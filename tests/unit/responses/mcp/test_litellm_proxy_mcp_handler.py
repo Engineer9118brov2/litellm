@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import importlib
+import json
 import logging
 import sys
 import types
@@ -11,7 +12,9 @@ from datetime import datetime
 from typing import Any, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
@@ -1121,6 +1124,114 @@ async def test_a_tool_waiting_for_input_is_not_logged_as_a_completed_call(monkey
     await _call_the_tool(tool_name)
 
     assert (logged.successes, logged.failures) == ((), ())
+
+
+def _fake_llm(request: httpx.Request) -> httpx.Response:
+    """An OpenAI-compatible model that calls the first tool it is offered, then answers."""
+    body: Final = json.loads(request.content)
+    answered: Final = any(message["role"] == "tool" for message in body["messages"])
+    call: Final = {"id": "call-1", "type": "function", "function": {"arguments": "{}"}}
+    message: Final = (
+        {"role": "assistant", "content": "done"}
+        if answered
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**call, "function": {**call["function"], "name": body["tools"][0]["function"]["name"]}}],
+        }
+    )
+    reason: Final = "stop" if answered else "tool_calls"
+    reply: Final = {"id": "chat-1", "created": 0, "model": "fake"}
+    if not body.get("stream"):
+        choices: Final = [{"index": 0, "message": message, "finish_reason": reason}]
+        return httpx.Response(200, json={**reply, "object": "chat.completion", "choices": choices})
+    delta: Final = (
+        message if answered else {**message, "tool_calls": [{**message["tool_calls"][0], "index": 0}]}
+    )
+    events: Final = "".join(
+        "data: " + json.dumps({**reply, "object": "chat.completion.chunk", "choices": [choice]}) + "\n\n"
+        for choice in (
+            {"index": 0, "delta": delta, "finish_reason": None},
+            {"index": 0, "delta": {}, "finish_reason": reason},
+        )
+    )
+    return httpx.Response(200, text=events + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("route", ["responses", "chat"])
+@pytest.mark.parametrize("otel_v2", [False, True], ids=["otel v1", "otel v2"])
+async def test_a_failed_tool_call_leaves_the_requests_trace_span_alone(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, otel_v2: bool, route: str, stream: bool
+) -> None:
+    pytest.importorskip("opentelemetry")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode, use_span
+
+    from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+    from litellm.integrations.otel import OpenTelemetryV2Config
+    from litellm.integrations.otel.logger import OpenTelemetryV2
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.integrations.otel.plumbing.context import set_request_root_span
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", str(otel_v2).lower())
+    is_otel_v2_enabled.cache_clear()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://llm.test/v1/chat/completions").mock(side_effect=_fake_llm)
+
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    logger: Final = (
+        OpenTelemetryV2(config=OpenTelemetryV2Config(), tracer_provider=provider)
+        if otel_v2
+        else OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=provider)
+    )
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    _serve_an_in_process_tool(monkeypatch, _failing_tool)
+    request_span: Final = provider.get_tracer("proxy").start_span("Received Proxy Server Request")
+    if otel_v2:
+        set_request_root_span(request_span)
+    caller: Final = UserAPIKeyAuth(
+        api_key=hash_token("tool-caller"),
+        parent_otel_span=request_span,
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op", mcp_servers=["srv-reports"]),
+    )
+    request: Final = {
+        "model": "custom_openai/fake",
+        "api_base": "https://llm.test/v1",
+        "api_key": "none",
+        "stream": stream,
+        "metadata": {"user_api_key_auth": caller},
+        "litellm_metadata": {"user_api_key_auth": caller},
+        "tools": [{"type": "mcp", "server_label": "r", "server_url": "litellm_proxy/mcp", "require_approval": "never"}],
+    }
+
+    with use_span(request_span, end_on_exit=False) if otel_v2 else nullcontext():
+        response: Final = (
+            await litellm.aresponses(input="go", **request)
+            if route == "responses"
+            else await litellm.acompletion(messages=[{"role": "user", "content": "go"}], **request)
+        )
+        if stream:
+            async for _ in response:
+                pass
+    await drain_logging_tasks()
+
+    tool_spans: Final = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.status.status_code is StatusCode.ERROR and "list_reports" in f"{span.name} {dict(span.attributes)}"
+    ]
+    assert request_span.is_recording()
+    assert request_span.status.status_code is StatusCode.UNSET
+    assert [event.name for event in request_span.events if event.name == "exception"] == []
+    assert not {"error.type", "http.response.status_code"} & set(request_span.attributes)
+    assert len(tool_spans) == 1
+    is_otel_v2_enabled.cache_clear()
 
 
 @pytest.mark.asyncio
