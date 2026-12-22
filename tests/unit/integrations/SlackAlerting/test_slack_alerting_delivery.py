@@ -261,15 +261,14 @@ async def test_an_alert_turned_off_while_it_waits_is_not_sent(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_change_requests_on")
 @pytest.mark.parametrize("cleared", ["", []])
+@pytest.mark.parametrize("alert_type", [AgentChangeAlertType.agent_change_proposed, "agent_change_proposed"])
 async def test_a_change_alert_with_a_cleared_webhook_uses_the_default_one(
-    respx_mock: respx.MockRouter, cleared: str | list[str]
+    respx_mock: respx.MockRouter, cleared: str | list[str], alert_type: AgentChangeAlertType
 ) -> None:
     route: Final = _webhook(respx_mock)
     sender: Final = SlackAlerting(alerting=["slack"], batch_size=1)
     sender.update_values(alert_to_webhook_url={AgentChangeAlertType.agent_change_proposed.value: cleared})
-    await sender.send_alert(
-        message="cleared", level="Low", alert_type=AgentChangeAlertType.agent_change_proposed, alerting_metadata={}
-    )
+    await sender.send_alert(message="cleared", level="Low", alert_type=alert_type, alerting_metadata={})
     (text,) = _posted_texts(route)
     assert "cleared" in text
 

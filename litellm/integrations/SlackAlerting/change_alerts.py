@@ -46,11 +46,11 @@ class ChangeAlerts:
 
     async def _drain(self) -> None:
         while not self._queue.empty():
-            event = self._queue.get_nowait()
-            if self._is_on(event):  # it may have been turned off while the event waited
-                await self._deliver(event)
+            await self._deliver(self._queue.get_nowait())
 
     async def _deliver(self, event: AgentChangeEvent) -> None:
+        if not self._is_on(event):  # it may have been turned off while the event waited
+            return
         sender: Final = self._sender
         chat: Final = sender.send_alert(
             message=(
